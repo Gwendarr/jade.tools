@@ -1433,9 +1433,17 @@ def friendly_ytdlp_error(stderr):
     if ("signature solving failed" in low or "n challenge" in low
             or "only images are available" in low
             or "requested format is not available" in low):
-        return ("YouTube требует решения JS-проверки — yt-dlp не смог получить "
-                "форматы. Нужен JavaScript-рантайм Deno (см. README, раздел "
-                "«Cookies и доступ к YouTube»); возможно, также cookies.")
+        msg = ("YouTube требует решения JS-проверки — yt-dlp не смог получить "
+               "форматы. Обычно это значит, что нужен JavaScript-рантайм Deno "
+               "(см. README, раздел «Cookies и доступ к YouTube»), а если Deno "
+               "уже установлен — устарел сам yt-dlp: YouTube меняет эту "
+               "проверку чаще, чем выходят его релизы.")
+        upd = cached_ytdlp_update()
+        if upd and upd.get("status") == "available":
+            msg += (f" Сейчас доступна версия yt-dlp {upd.get('latest')} "
+                    f"(у вас {upd.get('current')}) — обновите её в настройках, "
+                    f"раздел «журнал и обновления».")
+        return msg
     if "drm" in low:
         return "Видео защищено DRM — скачать его через yt-dlp нельзя."
     if "private video" in low or "sign in if you" in low:
@@ -1444,6 +1452,36 @@ def friendly_ytdlp_error(stderr):
         return "Видео недоступно (удалено, скрыто или заблокировано по региону)."
     last = [ln for ln in s.splitlines() if ln.strip()]
     return last[-1][-300:] if last else "yt-dlp вернул ошибку."
+
+
+def _ytdlp_error_rank(stderr):
+    """Насколько сырая ошибка yt-dlp объясняет настоящую причину (0–2). Нужна,
+    когда провалились обе попытки — с cookies и без: показывать «вторую», как
+    раньше, неверно, если вторая — просто антибот-заглушка. Живой случай
+    (YouTube-шортс, cookies из Zen свежие): попытка С cookies падала на
+    JS-проверке («Only images are available» / «Requested format is not
+    available»), а попытка БЕЗ cookies — на «Sign in to confirm you're not a
+    bot»; показанное сообщение отправляло пользователя перелогиниваться в
+    браузере, хотя причины в cookies не было.
+
+      2 — JS-проверка/форматы: конкретная причина, чинится Deno/yt-dlp.
+      1 — всё прочее (приватное видео, DRM, 429, не найден профиль cookies).
+      0 — «подтвердите, что вы не бот»: самая общая реакция; сюда же ловушка
+          попытки без cookies, поэтому как объяснение причины — последняя."""
+    low = (stderr or "").lower()
+    if "confirm you" in low and "bot" in low:
+        return 0
+    if ("signature solving failed" in low or "n challenge" in low
+            or "only images are available" in low
+            or "requested format is not available" in low):
+        return 2
+    return 1
+
+
+def _better_error(first_err, first_rank, second_err, second_rank):
+    """Из двух проваленных попыток выбираем ту ошибку, что информативнее (см.
+    _ytdlp_error_rank). При равенстве — вторая, как и раньше."""
+    return first_err if first_rank > second_rank else (second_err or first_err)
 
 
 def _run_ytdlp_json_once(url, cookies):
@@ -1455,16 +1493,17 @@ def _run_ytdlp_json_once(url, cookies):
         )
     except subprocess.TimeoutExpired:
         logger.warning("yt-dlp: превышено время ожидания для %s", url)
-        return None, "Превышено время ожидания yt-dlp."
+        return None, "Превышено время ожидания yt-dlp.", 1
     except FileNotFoundError:
         logger.error("yt-dlp не найден в PATH")
-        return None, "yt-dlp не найден — установите его и проверьте PATH."
+        return None, "yt-dlp не найден — установите его и проверьте PATH.", 1
     if proc.returncode != 0:
-        return None, friendly_ytdlp_error(proc.stderr)
+        return (None, friendly_ytdlp_error(proc.stderr),
+                _ytdlp_error_rank(proc.stderr))
     try:
-        return json.loads(proc.stdout), ""
+        return json.loads(proc.stdout), "", 0
     except Exception:
-        return None, "Не удалось разобрать ответ yt-dlp."
+        return None, "Не удалось разобрать ответ yt-dlp.", 1
 
 
 def _cookies_enabled():
@@ -1502,22 +1541,24 @@ def run_ytdlp_json_ex(url):
     сценарий, ради которого cookies вообще подключаются «по требованию», а не
     всегда (TikTok со старыми cookies из общего файла/браузера отвечает 403,
     но без cookies отдаёт ролик мгновенно — см. README). Если провалились обе
-    попытки — отдаём ошибку второй, она обычно информативнее."""
+    попытки — отдаём ту ошибку, что информативнее (см. _ytdlp_error_rank /
+    _better_error): «антибот» из попытки без cookies не должна перекрывать
+    настоящую причину отказа из попытки с cookies."""
     t0 = time.time()
     first = _first_attempt_cookies()
-    info, err = _run_ytdlp_json_once(url, cookies=first)
+    info, err, rank = _run_ytdlp_json_once(url, cookies=first)
     if info is not None:
         logger.info("run_ytdlp_json_ex: %.0f мс, 1 попытка (cookies=%s) %s",
                     (time.time() - t0) * 1000, first, url)
         return info, ""
     if not _cookies_enabled():
         return None, err
-    info2, err2 = _run_ytdlp_json_once(url, cookies=not first)
+    info2, err2, rank2 = _run_ytdlp_json_once(url, cookies=not first)
     logger.info("run_ytdlp_json_ex: %.0f мс, 2 попытки %s",
                 (time.time() - t0) * 1000, url)
     if info2 is not None:
         return info2, ""
-    return None, err2 or err
+    return None, _better_error(err, rank, err2, rank2)
 
 
 def run_ytdlp_json(url):
@@ -1536,18 +1577,19 @@ def _detect_playlist_once(url, cookies):
         )
     except subprocess.TimeoutExpired:
         logger.warning("yt-dlp: превышено время ожидания (flat-playlist) для %s", url)
-        return False, None, "Превышено время ожидания yt-dlp."
+        return False, None, "Превышено время ожидания yt-dlp.", 1
     except FileNotFoundError:
         logger.error("yt-dlp не найден в PATH")
-        return False, None, "yt-dlp не найден — установите его и проверьте PATH."
+        return False, None, "yt-dlp не найден — установите его и проверьте PATH.", 1
     if proc.returncode != 0:
-        return False, None, friendly_ytdlp_error(proc.stderr)
+        return (False, None, friendly_ytdlp_error(proc.stderr),
+                _ytdlp_error_rank(proc.stderr))
     try:
         data = json.loads(proc.stdout)
     except Exception:
-        return False, None, "Не удалось разобрать ответ yt-dlp."
+        return False, None, "Не удалось разобрать ответ yt-dlp.", 1
     is_playlist = data.get("_type") == "playlist" or isinstance(data.get("entries"), list)
-    return is_playlist, data, ""
+    return is_playlist, data, "", 0
 
 
 def detect_playlist(url):
@@ -1566,7 +1608,7 @@ def detect_playlist(url):
     Возвращает (is_playlist, info, error)."""
     t0 = time.time()
     first = _first_attempt_cookies()
-    is_pl, data, err = _detect_playlist_once(url, cookies=first)
+    is_pl, data, err, rank = _detect_playlist_once(url, cookies=first)
     if data is not None:
         logger.info("detect_playlist: %.0f мс, 1 попытка (cookies=%s, %s) %s",
                     (time.time() - t0) * 1000, first,
@@ -1574,13 +1616,13 @@ def detect_playlist(url):
         return is_pl, data, ""
     if not _cookies_enabled():
         return False, None, err
-    is_pl2, data2, err2 = _detect_playlist_once(url, cookies=not first)
+    is_pl2, data2, err2, rank2 = _detect_playlist_once(url, cookies=not first)
     logger.info("detect_playlist: %.0f мс, 2 попытки (%s) %s",
                 (time.time() - t0) * 1000,
                 "плейлист" if is_pl2 else "видео/ошибка", url)
     if data2 is not None:
         return is_pl2, data2, ""
-    return False, None, err2 or err
+    return False, None, _better_error(err, rank, err2, rank2)
 
 
 def resolve_video_or_playlist(url):
@@ -2018,6 +2060,18 @@ def start_install_job(targets):
 
 _YTDLP_UPDATE_CACHE_TTL = 1800   # с — не дёргать GitHub API чаще этого интервала
 _ytdlp_update_cache = {"ts": 0.0, "result": None}
+
+
+def cached_ytdlp_update():
+    """Последний ИЗВЕСТНЫЙ результат check_ytdlp_update() — только из кэша, без
+    сетевого запроса (None, если кэш пуст/устарел). Нужен в текстах ошибок
+    (friendly_ytdlp_error), где сходить на GitHub нельзя: там уже есть задержка
+    ответа пользователю. Кэш заполняет фоновая проверка при старте и страница
+    настроек, так что на практике он почти всегда горячий."""
+    cached = _ytdlp_update_cache["result"]
+    if cached and time.time() - _ytdlp_update_cache["ts"] < _YTDLP_UPDATE_CACHE_TTL:
+        return cached
+    return None
 
 
 def ytdlp_current_version():
