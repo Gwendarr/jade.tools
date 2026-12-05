@@ -56,6 +56,7 @@ def _download_source(job_id, job, url):
         lambda cookies: core.ytdlp_cmd(
             "-o", out_tmpl, "-f", "bv*+ba/b", "--merge-output-format", "mp4",
             "--newline", "--progress", url, cookies=cookies,
+            fragments=core.CONCURRENT_FRAGMENTS,
         ),
         job, work, core.parse_dl_progress,
         err_needle=("error", "ffmpeg"), tail_len=300,

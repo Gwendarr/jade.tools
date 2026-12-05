@@ -277,11 +277,13 @@ def _prepare_thread(job_id, job, url, height):
                    if height else "bv*+ba/b")
             build_cmd = lambda cookies: core.ytdlp_cmd(
                 "-f", sel, "--merge-output-format", "mp4",
-                "-o", out_tmpl, "--newline", "--progress", url, cookies=cookies)
+                "-o", out_tmpl, "--newline", "--progress", url, cookies=cookies,
+                fragments=core.CONCURRENT_FRAGMENTS)
         else:
             build_cmd = lambda cookies: core.ytdlp_cmd(
                 "-f", "bestaudio/best",
-                "-o", out_tmpl, "--newline", "--progress", url, cookies=cookies)
+                "-o", out_tmpl, "--newline", "--progress", url, cookies=cookies,
+                fragments=core.CONCURRENT_FRAGMENTS)
 
         rc, err_tail = core.run_ytdlp_download(
             build_cmd, job, work, core.parse_dl_progress,

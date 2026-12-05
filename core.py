@@ -1344,7 +1344,13 @@ def is_supported_url(url):
     return isinstance(url, str) and url.strip().lower().startswith(_ALLOWED_URL_SCHEMES)
 
 
-def ytdlp_cmd(*extra, no_playlist=True, cookies=False):
+# Параллельная загрузка фрагментов (DASH/HLS) — YouTube отдаёт видео кусками,
+# и несколько одновременных коннектов стабильно быстрее одного. На progressive-
+# форматах (не фрагментированных) флаг yt-dlp просто игнорирует — безопасно.
+CONCURRENT_FRAGMENTS = 8
+
+
+def ytdlp_cmd(*extra, no_playlist=True, cookies=False, fragments=0):
     """cookies=True подмешивает --cookies-from-browser/--cookies (см.
     cookies_args()) — вызывающий код сам решает, нужны ли они именно сейчас
     (см. run_ytdlp_json_ex/detect_playlist/run_ytdlp_download и
@@ -1358,6 +1364,9 @@ def ytdlp_cmd(*extra, no_playlist=True, cookies=False):
     cmd = [YT_DLP_BIN]
     # Всегда безопасные базовые флаги.
     cmd += ["--no-warnings", "--no-color", "--no-progress"]
+    # Параллельные фрагменты (только для скачивания; 0/None — выключено).
+    if fragments:
+        cmd += ["--concurrent-fragments", str(int(fragments))]
     # По умолчанию — только одно видео, даже если ссылка содержит list=...
     # Плейлист-логика (youtube.py) явно отключает это (no_playlist=False).
     if no_playlist:

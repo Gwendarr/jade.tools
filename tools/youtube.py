@@ -276,7 +276,8 @@ def _download_thread(job_id, job, url):
 
         rc, err_tail = core.run_ytdlp_download(
             lambda cookies: core.ytdlp_cmd(*args, "--newline", "--progress",
-                                           url, cookies=cookies),
+                                           url, cookies=cookies,
+                                           fragments=core.CONCURRENT_FRAGMENTS),
             job, work_dir, _parse_progress,
         )
         if rc is None:
