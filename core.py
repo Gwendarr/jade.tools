@@ -236,6 +236,11 @@ DEFAULT_SETTINGS = {
     "rate_limit_unit": "MB",        # KB|MB|Kbit|Mbit
     "theme": "dark",                # dark|light
     "embed_metadata": True,         # встраивать обложку+метаданные (скачать/нарезать)
+    "hw_encoding": True,            # кодировать видео на GPU (аппаратный энкодер
+                                    # NVENC/AMF/QSV — детект в core.hw_encoder_status());
+                                    # выкл — программное кодирование (libx264). Пока
+                                    # действует в «нарезать» (видео, без сжатия); в UI
+                                    # нарезки чекбокс стартует с этого значения
     "max_concurrent_downloads": "3",  # 1|2|3|5|unlimited — параллелизм скачивания плейлиста
     # Раздел 2 — пути
     "temp_mode": "app",             # app|system|custom — папка временных файлов

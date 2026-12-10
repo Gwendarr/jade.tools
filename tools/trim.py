@@ -437,10 +437,13 @@ _HW_VIDEO_ENCODER_ARGS = {
 }
 
 
-def _hw_video_encoder_args():
+def _hw_video_encoder_args(enabled=True):
     """(имя энкодера, его аргументы) или (None, None) — тогда кодирование
-    программное (libx264). Ждёт фоновый пробник до _HW_WAIT_SECONDS; при
+    программное (libx264). enabled=False — выключено пользователем (чекбокс в
+    UI / настройка hw_encoding). Ждёт фоновый пробник до _HW_WAIT_SECONDS; при
     неизвестном энкодере/неизвестных аргументах — тоже (None, None)."""
+    if not enabled:
+        return None, None
     st = core.hw_encoder_status()
     deadline = time.monotonic() + _HW_WAIT_SECONDS
     while st["state"] == "pending" and time.monotonic() < deadline:
@@ -568,7 +571,7 @@ def _trim_thread(job_id, job):
             sw = ["-c:v", "libx264", "-preset", "veryfast",
                   "-crf", "20", "-pix_fmt", "yuv420p"]
 
-            hw_enc, hw_args = _hw_video_encoder_args()
+            hw_enc, hw_args = _hw_video_encoder_args(bool(job.get("hw", True)))
             if hw_enc:
                 job["stage"] = "Нарезка… (аппаратное кодирование GPU)"
                 rc, errs = core.run_ffmpeg_progress(
@@ -913,6 +916,12 @@ def api_start():
         target_mb = 0
     c_height = core.parse_int(data.get("resolution"), 0)     # 0 = исходное
     audio_kbps = core.parse_int(data.get("audio_kbps"), 128)
+    # Аппаратное кодирование: флаг из запроса; если клиент его не прислал —
+    # значение общей настройки hw_encoding (DEFAULT_SETTINGS). Действует только
+    # на видео без сжатия (см. _hw_video_encoder_args).
+    hw_flag = data.get("hw")
+    hw = (bool(core.get_settings().get("hw_encoding", True))
+          if hw_flag is None else bool(hw_flag))
     try:
         start = float(data.get("start"))
         end = float(data.get("end"))
@@ -961,6 +970,7 @@ def api_start():
             "audio_index": audio_index,
             "compress": compress, "target_mb": target_mb,
             "c_height": c_height, "audio_kbps": audio_kbps,
+            "hw": hw,
         })
 
     t = threading.Thread(target=_trim_thread, args=(job_id, job), daemon=True)

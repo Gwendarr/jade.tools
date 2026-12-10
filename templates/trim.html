@@ -274,6 +274,12 @@
       <div style="height:16px"></div>
     </div>
 
+    <div id="hwWrap" class="hidden">
+      <label class="chk-row"><input type="checkbox" id="hwToggle" {% if settings.hw_encoding %}checked{% endif %}> аппаратное кодирование (GPU)</label>
+      <p class="hint" style="margin-top:6px">быстрее и почти без нагрузки на процессор (энкодер видеокарты);
+      выключите — программное кодирование (x264), чуть лучшее качество при том же размере</p>
+    </div>
+
     <div class="grid">
       <div>
         <label>формат</label>
@@ -1045,7 +1051,15 @@ function setOutMode(mode){
   fillFormat(mode);
   // Блок «сжать» — только для видео.
   $("compressWrap").classList.toggle("hidden", mode !== "video");
+  updateHwVisibility(mode);
   updateTrimBtn();
+}
+
+// Чекбокс «аппаратное кодирование»: виден только в режиме видео и только без
+// «сжать» — двухпроходное сжатие пока всегда программное (x264), hw-флаг не
+// применяется, поэтому и чекбокс прячем, чтобы не вводить в заблуждение.
+function updateHwVisibility(mode){
+  $("hwWrap").classList.toggle("hidden", mode !== "video" || $("compressToggle").checked);
 }
 document.querySelectorAll("#outModeSeg button").forEach(b=>
   b.addEventListener("click", ()=> setOutMode(b.dataset.mode)));
@@ -1057,6 +1071,7 @@ function updateTrimBtn(){
 }
 $("compressToggle").addEventListener("change", ()=>{
   $("compressMenu").classList.toggle("hidden", !$("compressToggle").checked);
+  updateHwVisibility(ed && ed.out_mode);
   updateTrimBtn();
 });
 document.querySelectorAll("#compressMenu .presets button").forEach(b=>
@@ -1069,6 +1084,7 @@ $("btnTrim").addEventListener("click", async ()=>{
   const payload = {job_id: ed.job_id, start: ed.start, end: ed.end,
                    mode, format: mode === "video" ? "mp4" : ($("outFmt").value || "mp3"),
                    audio: parseInt($("audioTrack").value, 10) || 0,
+                   hw: $("hwToggle").checked,
                    compress,
                    target_mb: parseFloat($("targetMb").value) || 0,
                    resolution: parseInt($("resolution").value, 10) || 0,
