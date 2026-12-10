@@ -19,6 +19,7 @@ import uuid
 import shutil
 import threading
 import subprocess
+import time
 import urllib.request
 from pathlib import Path
 
@@ -362,6 +363,43 @@ def _tag(seconds):
     return (f"{h}h{m:02d}m{sec:02d}s" if h else f"{m}m{sec:02d}s")
 
 
+# --- Аппаратное кодирование видео при нарезке (GPU-энкодеры) -----------------
+# libx264 на длинных роликах грузит все ядра CPU (100% загрузка, приложение
+# виснет). Если на машине доступен аппаратный энкодер (core.hw_encoder_status()
+# — детект пробным мини-энкоддом, фаза 1), видео-нарезка кодируется им.
+# Аргументы подобраны по синтаксису каждого энкодера (NVENC vbr/cq ≈ CRF-режим
+# x264; AMF QVBR; QSV ICQ). Если hw-прогон упал (другая сборка ffmpeg, драйвер,
+# ограничения) — best-effort автоповтор на libx264, тот же паттерн, что и
+# обложка в аудиорежиме. Режим «сжать + обрезать» (двухпроходный) пока
+# остаётся на x264 — отдельный этап.
+
+_HW_WAIT_SECONDS = 15.0   # запас на фоновый пробник (обычно <1с; без GPU
+                          # кандидаты падают быстро, таймаут каждого — в core)
+
+_HW_VIDEO_ENCODER_ARGS = {
+    "h264_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0"],
+    "h264_amf": ["-usage", "transcoding", "-rc", "qvbr", "-qvbr_quality_level", "20"],
+    "h264_qsv": ["-preset", "veryfast", "-global_quality", "21"],
+}
+
+
+def _hw_video_encoder_args():
+    """(имя энкодера, его аргументы) или (None, None) — тогда кодирование
+    программное (libx264). Ждёт фоновый пробник до _HW_WAIT_SECONDS; при
+    неизвестном энкодере/неизвестных аргументах — тоже (None, None)."""
+    st = core.hw_encoder_status()
+    deadline = time.monotonic() + _HW_WAIT_SECONDS
+    while st["state"] == "pending" and time.monotonic() < deadline:
+        time.sleep(0.25)
+        st = core.hw_encoder_status()
+    if st["state"] != "done" or not st.get("encoder"):
+        return None, None
+    args = _HW_VIDEO_ENCODER_ARGS.get(st["encoder"])
+    if args is None:
+        return None, None
+    return st["encoder"], list(args)
+
+
 def _fetch_cover(url, dst):
     """Скачать обложку и привести к JPEG (Pillow — уже зависимость проекта)
     для надёжного встраивания в аудио любым источником (webp/png/...).
@@ -468,14 +506,30 @@ def _trim_thread(job_id, job):
             p2 += meta_args + ["-movflags", "+faststart", str(out)]
             rc, errs = core.run_ffmpeg_progress(p2, job, dur, base=50.0, span=50.0)
         elif mode == "video":
-            args = seek + ["-t", f"{dur:.3f}", "-map", "0:v:0", "-map", f"0:a:{aidx}?",
-                           "-c:v", "libx264", "-preset", "veryfast",
-                           "-crf", "20", "-pix_fmt", "yuv420p",
-                           "-c:a", "aac", "-b:a", "192k"]
+            head = seek + ["-t", f"{dur:.3f}", "-map", "0:v:0", "-map", f"0:a:{aidx}?"]
+            tail = ["-c:a", "aac", "-b:a", "192k"]
             if afade:
-                args += ["-af", afade]
-            args += meta_args + ["-movflags", "+faststart", str(out)]
-            rc, errs = core.run_ffmpeg_progress(args, job, dur)
+                tail += ["-af", afade]
+            tail += meta_args + ["-movflags", "+faststart", str(out)]
+            sw = ["-c:v", "libx264", "-preset", "veryfast",
+                  "-crf", "20", "-pix_fmt", "yuv420p"]
+
+            hw_enc, hw_args = _hw_video_encoder_args()
+            if hw_enc:
+                job["stage"] = "Нарезка… (аппаратное кодирование GPU)"
+                rc, errs = core.run_ffmpeg_progress(
+                    head + ["-c:v", hw_enc] + hw_args + ["-pix_fmt", "yuv420p"] + tail,
+                    job, dur)
+                if rc != 0 and job["status"] != "canceled":
+                    # Аппаратный энкодер не справился — best-effort повтор
+                    # программным x264 (run_ffmpeg_progress кладёт -y, поэтому
+                    # частичный файл hw-прогона просто перезапишется).
+                    core.logger.warning("Нарезать: аппаратный энкодер (%s) не удался, "
+                                        "повтор программным x264 (%s)",
+                                        hw_enc, job.get("title"))
+                    rc, errs = core.run_ffmpeg_progress(head + sw + tail, job, dur)
+            else:
+                rc, errs = core.run_ffmpeg_progress(head + sw + tail, job, dur)
         else:
             # Аудио: обложка + метаданные, best-effort. WAV не поддерживает
             # встраивание вовсе (ни то, ни другое — формат ограничен) — не

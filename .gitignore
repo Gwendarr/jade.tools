@@ -17,6 +17,7 @@ settings.json
 # Инструменты разработки / чистый экспорт
 .claude/
 unsloth-tmp/
+status.txt
 _clean_export/
 _release_staging/
 jade.tools_*.zip
