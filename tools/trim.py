@@ -188,22 +188,76 @@ def _ffprobe_fps(path):
         return 0.0
 
 
+_STRIP_LONG_RANGE_S = 120.0   # длиннее — полный прогон декода слишком дорог
+_STRIP_OVERALL_S = 240.0      # общий предел на покадровый путь
+
+
+def _extract_frames_per_seek(src, tmp, a, b, n, height):
+    """n кадров в точных моментах через быстрый seek (-ss до -i): декодируется
+    только от ближайшего ключевого кадра до момента, а не весь участок.
+    True, если извлечены все кадры."""
+    tmp.mkdir(parents=True, exist_ok=True)
+    step = (b - a) / n
+    t_start = time.monotonic()
+    for i in range(n):
+        if time.monotonic() - t_start > _STRIP_OVERALL_S:
+            core.logger.warning("Нарезать: покадровая полоса не уложилась в %.0fс",
+                                _STRIP_OVERALL_S)
+            return False
+        t = a + i * step
+        cmd = [core.FFMPEG_BIN, "-v", "error", "-y", "-ss", f"{t:.3f}",
+               "-i", str(src), "-frames:v", "1", "-vf", f"scale=-1:{height}",
+               "-q:v", "4", str(tmp / f"f_{i:04d}.jpg")]
+        proc = subprocess.run(cmd, capture_output=True, timeout=30,
+                              creationflags=core._NO_WINDOW)
+        if proc.returncode != 0:
+            return False
+    return True
+
+
 def _make_filmstrip(src, out, a, b, n, height=_FILMSTRIP_HEIGHT):
-    """Полоса из n кадров для участка [a, b] видео. Путь или None."""
+    """Полоса из n кадров для участка [a, b] видео. Путь или None.
+
+    Короткий участок — один прогон с fps-фильтром (дёшево и точно). Длинный —
+    покадровый seek: fps-фильтр вынужден декодировать ВЕСЬ участок (час 1080p
+    при открытии редактора = минуты на 100% CPU), а seek декодирует только до
+    ближайшего ключевого кадра. Результат пишется атомарно (.part → replace):
+    прерванный прогон не оставляет битый файл в кэше полос."""
     dur = b - a
     if dur <= 0 or n < 1:
         return None
-    fps = n / dur
-    vf = f"fps={fps:.6f},scale=-1:{height},tile={n}x1"
+    tmp = out.parent / f"strip_tmp_{uuid.uuid4().hex[:8]}"
+    # .part.jpg (а не .jpg.part): ffmpeg выводит формат из РАСШИРЕНИЯ имени,
+    # поэтому временный файл обязан заканчиваться на .jpg
+    part = out.with_name(out.stem + ".part" + out.suffix)
     try:
-        subprocess.run(
-            [core.FFMPEG_BIN, "-v", "error", "-y", "-ss", f"{a:.3f}", "-i", str(src),
-             "-t", f"{dur:.3f}", "-vf", vf, "-frames:v", "1", str(out)],
-            capture_output=True, timeout=300, creationflags=core._NO_WINDOW,
-        )
+        if dur > _STRIP_LONG_RANGE_S:
+            if not _extract_frames_per_seek(src, tmp, a, b, n, height):
+                return None
+            cmd = [core.FFMPEG_BIN, "-v", "error", "-y", "-framerate", "1",
+                   "-i", str(tmp / "f_%04d.jpg"), "-vf", f"tile={n}x1",
+                   "-frames:v", "1", str(part)]
+        else:
+            fps = n / dur
+            vf = f"fps={fps:.6f},scale=-1:{height},tile={n}x1"
+            cmd = [core.FFMPEG_BIN, "-v", "error", "-y", "-ss", f"{a:.3f}",
+                   "-i", str(src), "-t", f"{dur:.3f}", "-vf", vf,
+                   "-frames:v", "1", str(part)]
+        subprocess.run(cmd, capture_output=True, timeout=300,
+                       creationflags=core._NO_WINDOW)
+        if part.is_file():
+            os.replace(part, out)
+            return str(out)
+        return None
     except Exception:
         return None
-    return str(out) if Path(out).is_file() else None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        try:
+            if part.exists():
+                part.unlink()
+        except OSError:
+            pass
 
 
 def _analyze_source(job, src):
