@@ -1055,11 +1055,11 @@ function setOutMode(mode){
   updateTrimBtn();
 }
 
-// Чекбокс «аппаратное кодирование»: виден только в режиме видео и только без
-// «сжать» — двухпроходное сжатие пока всегда программное (x264), hw-флаг не
-// применяется, поэтому и чекбокс прячем, чтобы не вводить в заблуждение.
+// Чекбокс «аппаратное кодирование»: виден в режиме видео — и без «сжать», и с
+// «сжать», потому что двухпроходное сжатие теперь тоже кодируется GPU-энкодером
+// (при выключенном hw — программным x264).
 function updateHwVisibility(mode){
-  $("hwWrap").classList.toggle("hidden", mode !== "video" || $("compressToggle").checked);
+  $("hwWrap").classList.toggle("hidden", mode !== "video");
 }
 document.querySelectorAll("#outModeSeg button").forEach(b=>
   b.addEventListener("click", ()=> setOutMode(b.dataset.mode)));

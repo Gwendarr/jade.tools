@@ -423,9 +423,10 @@ def _tag(seconds):
 # — детект пробным мини-энкоддом, фаза 1), видео-нарезка кодируется им.
 # Аргументы подобраны по синтаксису каждого энкодера (NVENC vbr/cq ≈ CRF-режим
 # x264; AMF QVBR; QSV ICQ). Если hw-прогон упал (другая сборка ffmpeg, драйвер,
-# ограничения) — best-effort автоповтор на libx264, тот же паттерн, что и
-# обложка в аудиорежиме. Режим «сжать + обрезать» (двухпроходный) пока
-# остаётся на x264 — отдельный этап.
+# ограничения) — best-effort лестница: GPU-декод+кодирование → GPU-кодирование
+# (софтверный декод) → libx264. Декод на GPU (-hwaccel d3d11va) снимает и
+# процессорную нагрузку на декодирование; режим «сжать + обрезать» кодируется
+# тем же энкодером (NVENC, целевой битрейт), AMF/QSV-сжатие оставлено на x264.
 
 _HW_WAIT_SECONDS = 15.0   # запас на фоновый пробник (обычно <1с; без GPU
                           # кандидаты падают быстро, таймаут каждого — в core)
@@ -434,6 +435,20 @@ _HW_VIDEO_ENCODER_ARGS = {
     "h264_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "20", "-b:v", "0"],
     "h264_amf": ["-usage", "transcoding", "-rc", "qvbr", "-qvbr_quality_level", "20"],
     "h264_qsv": ["-preset", "veryfast", "-global_quality", "21"],
+}
+
+# Декод на GPU: д3d11va доступен на Windows с любой современной видеокартой
+# (NVIDIA/AMD/Intel); для источников, чей декод не поддерживает GPU (например
+# AV1 на картах без AV1-декода), прогон падает и лестница переходит на
+# программный декод. Без -hwaccel_output_format кадры возвращаются в системную
+# память — поэтому filtergraph (scale в сжатии) работает как обычно.
+_HW_DECODE_PREFIX = ["-hwaccel", "d3d11va"]
+
+# Целевой битрейт для «сжать + обрезать» (двухпроходный). Пока только NVENC —
+# аргументы проверены; AMF/QSV оставлены на x264 (точность попадания в целевой
+# размер важнее скорости, а их целевой битрейт не проверен на реальном железе).
+_HW_VIDEO_BITRATE_ARGS = {
+    "h264_nvenc": ["-rc", "vbr"],
 }
 
 
@@ -538,30 +553,54 @@ def _trim_thread(job_id, job):
                                 "Увеличьте размер или уменьшите битрейт звука.")
                 return
             passlog = str(work / "ffpass")
+            bw = f"{int(video_kbps)}k"
+            # База без кодировщика: вход, тайминг, маппинг, пикс-формат
+            # (scale-фильтр добавляется к этой базе ниже, если задано разрешение).
             common = seek + ["-t", f"{dur:.3f}", "-map", "0:v:0", "-map", f"0:a:{aidx}?",
-                             "-c:v", "libx264", "-b:v", f"{int(video_kbps)}k",
-                             "-preset", "fast", "-pix_fmt", "yuv420p"]
+                             "-pix_fmt", "yuv420p"]
             if c_height > 0:
                 common += ["-vf", f"scale=-2:trunc(min(ih\\,{c_height})/2)*2"]
 
-            job["stage"] = "Сжатие — проход 1 из 2…"
-            rc, errs = core.run_ffmpeg_progress(
-                common + ["-pass", "1", "-passlogfile", passlog, "-an",
-                          "-f", "null", os.devnull], job, dur, base=0.0, span=50.0)
-            if job["status"] == "canceled":
-                return
-            if rc != 0:
-                job["status"] = "error"
-                job["error"] = "; ".join(errs[-2:]) or f"ffmpeg pass 1 exit code {rc}"
-                return
+            hw_enc, _ = _hw_video_encoder_args(bool(job.get("hw", True)))
+            hw_bitrate = _HW_VIDEO_BITRATE_ARGS.get(hw_enc) if hw_enc else None
+            # Сжатие под целевой размер: GPU-энкодер (NVENC) двухпроходно, без
+            # hwaccel-декода; при сбое — программный x264 (точный размер).
+            attempts = []
+            if hw_bitrate:
+                # Без hwaccel-декода: связка -hwaccel + -pass на NVENC капризна
+                # (падала в тестах), а софтверный декод здесь терпим — основной
+                # расход это двойной проход кодирования. maxrate/bufsize притягивают
+                # итоговый размер к целевому.
+                attempts.append(["-c:v", hw_enc] + hw_bitrate + ["-b:v", bw,
+                                "-maxrate", bw, "-bufsize", f"{int(video_kbps) * 2}k"])
+            attempts.append(["-c:v", "libx264", "-b:v", bw, "-preset", "fast"])
 
-            job["stage"] = "Сжатие — проход 2 из 2…"
-            p2 = common + ["-pass", "2", "-passlogfile", passlog,
-                           "-c:a", "aac", "-b:a", f"{audio_kbps}k"]
-            if afade:
-                p2 += ["-af", afade]
-            p2 += meta_args + ["-movflags", "+faststart", str(out)]
-            rc, errs = core.run_ffmpeg_progress(p2, job, dur, base=50.0, span=50.0)
+            rc, errs = 1, ["не удалось начать сжатие"]
+            for enc in attempts:
+                full = common + enc
+                job["stage"] = "Сжатие — проход 1 из 2…"
+                rc, errs = core.run_ffmpeg_progress(
+                    full + ["-pass", "1", "-passlogfile", passlog, "-an",
+                            "-f", "null", os.devnull], job, dur, base=0.0, span=50.0)
+                if job["status"] == "canceled":
+                    return
+                if rc != 0:
+                    core.logger.warning("Нарезать: сжатие (%s) — проход 1 не удался, "
+                                        "следующая попытка", enc[enc.index("-c:v") + 1])
+                    continue
+                job["stage"] = "Сжатие — проход 2 из 2…"
+                p2 = full + ["-pass", "2", "-passlogfile", passlog,
+                             "-c:a", "aac", "-b:a", f"{audio_kbps}k"]
+                if afade:
+                    p2 += ["-af", afade]
+                p2 += meta_args + ["-movflags", "+faststart", str(out)]
+                rc, errs = core.run_ffmpeg_progress(p2, job, dur, base=50.0, span=50.0)
+                if job["status"] == "canceled":
+                    return
+                if rc == 0:
+                    break
+                core.logger.warning("Нарезать: сжатие (%s) — проход 2 не удался, "
+                                    "следующая попытка", enc[enc.index("-c:v") + 1])
         elif mode == "video":
             head = seek + ["-t", f"{dur:.3f}", "-map", "0:v:0", "-map", f"0:a:{aidx}?"]
             tail = ["-c:a", "aac", "-b:a", "192k"]
@@ -574,13 +613,20 @@ def _trim_thread(job_id, job):
             hw_enc, hw_args = _hw_video_encoder_args(bool(job.get("hw", True)))
             if hw_enc:
                 job["stage"] = "Нарезка… (аппаратное кодирование GPU)"
+                enc_args = ["-c:v", hw_enc] + hw_args + ["-pix_fmt", "yuv420p"]
+                # Попытка 1: декод И кодирование на GPU (-hwaccel d3d11va).
                 rc, errs = core.run_ffmpeg_progress(
-                    head + ["-c:v", hw_enc] + hw_args + ["-pix_fmt", "yuv420p"] + tail,
-                    job, dur)
+                    _HW_DECODE_PREFIX + head + enc_args + tail, job, dur)
                 if rc != 0 and job["status"] != "canceled":
-                    # Аппаратный энкодер не справился — best-effort повтор
-                    # программным x264 (run_ffmpeg_progress кладёт -y, поэтому
-                    # частичный файл hw-прогона просто перезапишется).
+                    # Попытка 2: кодирование на GPU, декод программный — для
+                    # источников, чей декод не поддерживает GPU (AV1 на картах
+                    # без AV1-декода и т.п.).
+                    core.logger.warning("Нарезать: GPU-декод не удался, повтор с "
+                                        "программным декодом (%s)", job.get("title"))
+                    rc, errs = core.run_ffmpeg_progress(head + enc_args + tail, job, dur)
+                if rc != 0 and job["status"] != "canceled":
+                    # Попытка 3: всё программное (run_ffmpeg_progress кладёт -y,
+                    # поэтому частичный файл предыдущего прогона перезапишется).
                     core.logger.warning("Нарезать: аппаратный энкодер (%s) не удался, "
                                         "повтор программным x264 (%s)",
                                         hw_enc, job.get("title"))
