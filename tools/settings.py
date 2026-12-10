@@ -24,7 +24,7 @@ bp = Blueprint("settings", __name__, url_prefix="/settings")
 #  и/или публикации: день/месяц/год, год 2 цифры)
 #  Значение статичное (НЕ вычисляется от системной даты).
 # =============================================================================
-VERSION_NUMBER = "2.051226"
+VERSION_NUMBER = "2.101226"
 VERSION = f"{VERSION_NUMBER} - jade.tools by Gwendarr"
 
 # Метаданные для навигации (иконка-шестерёнка добавляется отдельно, внизу панели).
@@ -117,6 +117,7 @@ def _state():
         "stats": _stats(),
         "deps": {"groups": core.dependency_groups(),
                  "ytdlp_source_kind": core.ytdlp_source_kind()},
+        "hw_encoder": core.hw_encoder_status(),
         "paths": _paths(),
     }
 

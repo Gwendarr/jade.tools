@@ -2448,6 +2448,88 @@ def run_ffmpeg_progress(args, job, duration, base=0.0, span=100.0):
     return rc, err_tail
 
 
+# --- Аппаратное кодирование видео (GPU-энкодеры) -----------------------------
+# Перекодирование видео (libx264) — софтверное и на длинных роликах грузит
+# все ядра CPU. Аппаратные энкодеры видеокарты (NVENC/AMF/QSV) решают ту же
+# задачу на GPU. Доступность проверяется пробным мини-энкоддом: энкодер,
+# присутствующий в сборке ffmpeg, ≠ работающий на этой машине (может не быть
+# GPU/драйвера). Если ничего не работает — вызывающий код использует libx264
+# как раньше. Детект ленивый: фоновый пробник запускается при первом обращении
+# (см. hw_encoder_status), результат кэшируется до конца сессии.
+
+_HW_ENCODER_CANDIDATES = (
+    ("h264_nvenc", "NVIDIA NVENC"),
+    ("h264_amf", "AMD AMF"),
+    ("h264_qsv", "Intel Quick Sync"),
+)
+_HW_PROBE_TIMEOUT = 20
+
+_hw_lock = threading.Lock()
+_hw_probe = {"state": "pending", "encoder": None, "label": "", "gpu": ""}
+_hw_probe_started = False
+
+
+def _probe_one_encoder(name):
+    """Пробный мини-энкод (0.5с, 320x240, синтетический источник) в null-muxer:
+    True только если энкодер реально работает (не просто есть в бинарнике)."""
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y",
+           "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10", "-t", "0.5",
+           "-c:v", name, "-pix_fmt", "yuv420p", "-f", "null", "-"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True,
+                              timeout=_HW_PROBE_TIMEOUT, creationflags=_NO_WINDOW)
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _probe_gpu_name():
+    """Название видеокарты best-effort (nvidia-smi есть только на машинах с
+    NVIDIA); пустая строка, если не удалось."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10,
+            encoding="utf-8", errors="replace", creationflags=_NO_WINDOW)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return ""
+        return proc.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        return ""
+
+
+def _run_hw_probe():
+    global _hw_probe
+    encoder = label = gpu = None
+    for name, lbl in _HW_ENCODER_CANDIDATES:
+        if _probe_one_encoder(name):
+            encoder, label = name, lbl
+            break
+    if encoder == "h264_nvenc":
+        gpu = _probe_gpu_name()
+    with _hw_lock:
+        _hw_probe = {"state": "done", "encoder": encoder,
+                     "label": label or "", "gpu": gpu or ""}
+    if encoder:
+        logger.info("Аппаратный энкодер: %s%s", label, f" ({gpu})" if gpu else "")
+    else:
+        logger.info("Аппаратный энкодер не найден — используется программный (libx264)")
+
+
+def hw_encoder_status():
+    """Статус для страницы настроек: {"state": "pending"|"done", "encoder",
+    "label", "gpu"}. При первом обращении лениво запускает фоновый пробник
+    (запрос не блокирует); повторные вызовы отдают кэш до конца сессии."""
+    global _hw_probe_started
+    with _hw_lock:
+        state = dict(_hw_probe)
+        if state["state"] == "pending" and not _hw_probe_started:
+            _hw_probe_started = True
+            threading.Thread(target=_run_hw_probe, daemon=True,
+                             name="hw-encoder-probe").start()
+    return state
+
+
 # --- Статистика и очистка (для страницы настроек) ----------------------------
 
 def path_stats(path):

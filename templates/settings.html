@@ -330,6 +330,9 @@
       <div class="info"><b>Deno</b><div class="meta" id="meta_deno">—</div></div>
       <button class="ghost" id="btnReinstallDeno">переустановить</button>
     </div>
+    <div class="clear-row">
+      <div class="info"><b>аппаратное кодирование (GPU)</b><div class="meta" id="meta_hwenc">—</div></div>
+    </div>
   </div>
 
   <button class="danger" id="btnReset" style="width:100%">сбросить настройки</button>
@@ -410,6 +413,7 @@ function applyState(st){
   refreshToggles();
   renderStats(st.stats);
   renderDeps(st.deps);
+  renderHwEnc(st.hw_encoder);
   renderPathRow("temp", st.paths.temp);
   renderPathRow("cache", st.paths.cache);
   // последнее подтверждённое значение — на него откатываем при отмене модалки
@@ -703,6 +707,29 @@ function renderDeps(deps){
   const fm = depsGroups.ffmpeg, dn = depsGroups.deno;
   $("meta_ffmpeg").textContent = fm && fm.found ? locationLabel(fm.source) : "не найдено";
   $("meta_deno").textContent = dn && dn.found ? locationLabel(dn.source) : "не найдено";
+}
+
+// Аппаратный энкодер (только отображение): пробник запускается в фоне при
+// первом /api/state; пока он работает — «проверяется…», страница перезапрашивает
+// состояние с ограниченным числом попыток (пробник гарантированно завершается
+// по таймаутам каждого кандидата).
+let hwRefreshTimer = null;
+let hwAttempts = 0;
+function renderHwEnc(hw){
+  const el = $("meta_hwenc");
+  if(!el) return;
+  if(!hw || hw.state !== "done"){
+    el.textContent = "проверяется…";
+    if(!hwRefreshTimer && hwAttempts < 10){
+      hwAttempts++;
+      hwRefreshTimer = setTimeout(()=>{ hwRefreshTimer = null; loadState(); }, 2000);
+    }
+    return;
+  }
+  if(hwRefreshTimer){ clearTimeout(hwRefreshTimer); hwRefreshTimer = null; }
+  el.textContent = hw.encoder
+    ? hw.label + (hw.gpu ? " · " + hw.gpu : "")
+    : "не найдено — программное кодирование (x264)";
 }
 
 // bin/pip — обновление доступно; system-other/missing — приложение не
